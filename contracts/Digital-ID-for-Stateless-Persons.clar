@@ -1,0 +1,282 @@
+(define-constant contract-owner tx-sender)
+(define-constant err-owner-only (err u100))
+(define-constant err-not-found (err u101))
+(define-constant err-already-exists (err u102))
+(define-constant err-unauthorized (err u103))
+(define-constant err-invalid-data (err u104))
+(define-constant err-expired (err u105))
+
+(define-map digital-identities
+  { identity-id: uint }
+  {
+    owner: principal,
+    full-name: (string-ascii 100),
+    date-of-birth: (string-ascii 10),
+    place-of-birth: (string-ascii 100),
+    biometric-hash: (string-ascii 64),
+    photo-hash: (string-ascii 64),
+    created-at: uint,
+    updated-at: uint,
+    status: (string-ascii 20),
+    verification-level: uint
+  }
+)
+
+(define-map identity-verifications
+  { identity-id: uint, verifier: principal }
+  {
+    verification-type: (string-ascii 50),
+    verified-at: uint,
+    expiry: uint,
+    metadata: (string-ascii 200),
+    is-active: bool
+  }
+)
+
+(define-map authorized-verifiers
+  { verifier: principal }
+  {
+    organization: (string-ascii 100),
+    verification-types: (list 10 (string-ascii 50)),
+    authorized-at: uint,
+    is-active: bool
+  }
+)
+
+(define-map identity-documents
+  { identity-id: uint, document-type: (string-ascii 50) }
+  {
+    document-hash: (string-ascii 64),
+    issuer: principal,
+    issued-at: uint,
+    expiry: uint,
+    metadata: (string-ascii 200)
+  }
+)
+
+(define-map identity-permissions
+  { identity-id: uint, accessor: principal }
+  {
+    permissions: (list 10 (string-ascii 30)),
+    granted-at: uint,
+    expires-at: uint,
+    is-active: bool
+  }
+)
+
+(define-data-var next-identity-id uint u1)
+
+(define-public (create-identity 
+  (full-name (string-ascii 100))
+  (date-of-birth (string-ascii 10))
+  (place-of-birth (string-ascii 100))
+  (biometric-hash (string-ascii 64))
+  (photo-hash (string-ascii 64)))
+  (let ((identity-id (var-get next-identity-id)))
+    (asserts! (> (len full-name) u0) err-invalid-data)
+    (asserts! (> (len date-of-birth) u0) err-invalid-data)
+    (asserts! (> (len biometric-hash) u0) err-invalid-data)
+    (asserts! (is-none (map-get? digital-identities { identity-id: identity-id })) err-already-exists)
+    (map-set digital-identities
+      { identity-id: identity-id }
+      {
+        owner: tx-sender,
+        full-name: full-name,
+        date-of-birth: date-of-birth,
+        place-of-birth: place-of-birth,
+        biometric-hash: biometric-hash,
+        photo-hash: photo-hash,
+        created-at: stacks-block-height,
+        updated-at: stacks-block-height,
+        status: "pending",
+        verification-level: u0
+      }
+    )
+    (var-set next-identity-id (+ identity-id u1))
+    (ok identity-id)
+  )
+)
+
+(define-public (authorize-verifier 
+  (verifier principal)
+  (organization (string-ascii 100))
+  (verification-types (list 10 (string-ascii 50))))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (> (len organization) u0) err-invalid-data)
+    (asserts! (> (len verification-types) u0) err-invalid-data)
+    (map-set authorized-verifiers
+      { verifier: verifier }
+      {
+        organization: organization,
+        verification-types: verification-types,
+        authorized-at: stacks-block-height,
+        is-active: true
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (verify-identity
+  (identity-id uint)
+  (verification-type (string-ascii 50))
+  (expiry uint)
+  (metadata (string-ascii 200)))
+  (let ((identity (unwrap! (map-get? digital-identities { identity-id: identity-id }) err-not-found))
+        (verifier-info (unwrap! (map-get? authorized-verifiers { verifier: tx-sender }) err-unauthorized)))
+    (asserts! (get is-active verifier-info) err-unauthorized)
+    (asserts! (is-some (index-of (get verification-types verifier-info) verification-type)) err-unauthorized)
+    (asserts! (> expiry stacks-block-height) err-invalid-data)
+    (map-set identity-verifications
+      { identity-id: identity-id, verifier: tx-sender }
+      {
+        verification-type: verification-type,
+        verified-at: stacks-block-height,
+        expiry: expiry,
+        metadata: metadata,
+        is-active: true
+      }
+    )
+    (let ((current-level (get verification-level identity))
+          (new-level (+ current-level u1)))
+      (map-set digital-identities
+        { identity-id: identity-id }
+        (merge identity { 
+          verification-level: new-level,
+          updated-at: stacks-block-height,
+          status: (if (>= new-level u3) "verified" "partial")
+        })
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (add-document
+  (identity-id uint)
+  (document-type (string-ascii 50))
+  (document-hash (string-ascii 64))
+  (expiry uint)
+  (metadata (string-ascii 200)))
+  (let ((identity (unwrap! (map-get? digital-identities { identity-id: identity-id }) err-not-found)))
+    (asserts! (or (is-eq tx-sender (get owner identity)) 
+                  (is-some (map-get? authorized-verifiers { verifier: tx-sender }))) err-unauthorized)
+    (asserts! (> (len document-type) u0) err-invalid-data)
+    (asserts! (> (len document-hash) u0) err-invalid-data)
+    (asserts! (> expiry stacks-block-height) err-invalid-data)
+    (map-set identity-documents
+      { identity-id: identity-id, document-type: document-type }
+      {
+        document-hash: document-hash,
+        issuer: tx-sender,
+        issued-at: stacks-block-height,
+        expiry: expiry,
+        metadata: metadata
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (grant-access
+  (identity-id uint)
+  (accessor principal)
+  (permissions (list 10 (string-ascii 30)))
+  (expires-at uint))
+  (let ((identity (unwrap! (map-get? digital-identities { identity-id: identity-id }) err-not-found)))
+    (asserts! (is-eq tx-sender (get owner identity)) err-unauthorized)
+    (asserts! (> (len permissions) u0) err-invalid-data)
+    (asserts! (> expires-at stacks-block-height) err-invalid-data)
+    (map-set identity-permissions
+      { identity-id: identity-id, accessor: accessor }
+      {
+        permissions: permissions,
+        granted-at: stacks-block-height,
+        expires-at: expires-at,
+        is-active: true
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (revoke-access
+  (identity-id uint)
+  (accessor principal))
+  (let ((identity (unwrap! (map-get? digital-identities { identity-id: identity-id }) err-not-found))
+        (permission (unwrap! (map-get? identity-permissions { identity-id: identity-id, accessor: accessor }) err-not-found)))
+    (asserts! (is-eq tx-sender (get owner identity)) err-unauthorized)
+    (map-set identity-permissions
+      { identity-id: identity-id, accessor: accessor }
+      (merge permission { is-active: false })
+    )
+    (ok true)
+  )
+)
+
+(define-public (update-identity-status
+  (identity-id uint)
+  (new-status (string-ascii 20)))
+  (let ((identity (unwrap! (map-get? digital-identities { identity-id: identity-id }) err-not-found)))
+    (asserts! (is-eq tx-sender (get owner identity)) err-unauthorized)
+    (map-set digital-identities
+      { identity-id: identity-id }
+      (merge identity { 
+        status: new-status,
+        updated-at: stacks-block-height
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-identity (identity-id uint))
+  (map-get? digital-identities { identity-id: identity-id })
+)
+
+(define-read-only (get-verification (identity-id uint) (verifier principal))
+  (map-get? identity-verifications { identity-id: identity-id, verifier: verifier })
+)
+
+(define-read-only (get-document (identity-id uint) (document-type (string-ascii 50)))
+  (map-get? identity-documents { identity-id: identity-id, document-type: document-type })
+)
+
+(define-read-only (get-permissions (identity-id uint) (accessor principal))
+  (map-get? identity-permissions { identity-id: identity-id, accessor: accessor })
+)
+
+(define-read-only (is-authorized-verifier (verifier principal))
+  (match (map-get? authorized-verifiers { verifier: verifier })
+    verifier-info (get is-active verifier-info)
+    false
+  )
+)
+
+(define-read-only (can-access-identity (identity-id uint) (accessor principal))
+  (let ((identity (map-get? digital-identities { identity-id: identity-id }))
+        (permissions (map-get? identity-permissions { identity-id: identity-id, accessor: accessor })))
+    (match identity
+      id-data (match permissions
+        perm-data (and (get is-active perm-data) (> (get expires-at perm-data) stacks-block-height))
+        (is-eq accessor (get owner id-data))
+      )
+      false
+    )
+  )
+)
+
+(define-read-only (get-identity-verification-level (identity-id uint))
+  (match (map-get? digital-identities { identity-id: identity-id })
+    identity (get verification-level identity)
+    u0
+  )
+)
+
+(define-read-only (is-verification-valid (identity-id uint) (verifier principal))
+  (match (map-get? identity-verifications { identity-id: identity-id, verifier: verifier })
+    verification (and (get is-active verification) (> (get expiry verification) stacks-block-height))
+    false
+  )
+)
