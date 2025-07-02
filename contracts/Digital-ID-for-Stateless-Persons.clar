@@ -280,3 +280,121 @@
     false
   )
 )
+
+(define-map emergency-contacts
+  { identity-id: uint, contact: principal }
+  {
+    contact-name: (string-ascii 50),
+    relationship: (string-ascii 30),
+    added-at: uint,
+    is-active: bool
+  }
+)
+
+(define-map recovery-requests
+  { identity-id: uint }
+  {
+    new-owner: principal,
+    initiated-by: principal,
+    initiated-at: uint,
+    confirmations: (list 5 principal),
+    required-confirmations: uint,
+    expires-at: uint,
+    is-active: bool
+  }
+)
+
+(define-constant recovery-timelock u144)
+(define-constant err-recovery-active (err u106))
+(define-constant err-recovery-expired (err u107))
+(define-constant err-insufficient-confirmations (err u108))
+
+(define-public (add-emergency-contact
+  (identity-id uint)
+  (contact principal)
+  (contact-name (string-ascii 50))
+  (relationship (string-ascii 30)))
+  (let ((identity (unwrap! (map-get? digital-identities { identity-id: identity-id }) err-not-found)))
+    (asserts! (is-eq tx-sender (get owner identity)) err-unauthorized)
+    (asserts! (> (len contact-name) u0) err-invalid-data)
+    (map-set emergency-contacts
+      { identity-id: identity-id, contact: contact }
+      {
+        contact-name: contact-name,
+        relationship: relationship,
+        added-at: stacks-block-height,
+        is-active: true
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (initiate-recovery
+  (identity-id uint)
+  (new-owner principal))
+  (let ((identity (unwrap! (map-get? digital-identities { identity-id: identity-id }) err-not-found))
+        (contact-info (unwrap! (map-get? emergency-contacts { identity-id: identity-id, contact: tx-sender }) err-unauthorized)))
+    (asserts! (get is-active contact-info) err-unauthorized)
+    (asserts! (is-none (map-get? recovery-requests { identity-id: identity-id })) err-recovery-active)
+    (map-set recovery-requests
+      { identity-id: identity-id }
+      {
+        new-owner: new-owner,
+        initiated-by: tx-sender,
+        initiated-at: stacks-block-height,
+        confirmations: (list tx-sender),
+        required-confirmations: u2,
+        expires-at: (+ stacks-block-height recovery-timelock),
+        is-active: true
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (confirm-recovery (identity-id uint))
+  (let ((recovery (unwrap! (map-get? recovery-requests { identity-id: identity-id }) err-not-found))
+        (contact-info (unwrap! (map-get? emergency-contacts { identity-id: identity-id, contact: tx-sender }) err-unauthorized)))
+    (asserts! (get is-active recovery) err-not-found)
+    (asserts! (get is-active contact-info) err-unauthorized)
+    (asserts! (> (get expires-at recovery) stacks-block-height) err-recovery-expired)
+    (asserts! (is-none (index-of (get confirmations recovery) tx-sender)) err-already-exists)
+    (let ((new-confirmations (unwrap! (as-max-len? (append (get confirmations recovery) tx-sender) u5) err-invalid-data)))
+      (map-set recovery-requests
+        { identity-id: identity-id }
+        (merge recovery { confirmations: new-confirmations })
+      )
+      (ok (len new-confirmations))
+    )
+  )
+)
+
+(define-public (execute-recovery (identity-id uint))
+  (let ((recovery (unwrap! (map-get? recovery-requests { identity-id: identity-id }) err-not-found))
+        (identity (unwrap! (map-get? digital-identities { identity-id: identity-id }) err-not-found)))
+    (asserts! (get is-active recovery) err-not-found)
+    (asserts! (> (get expires-at recovery) stacks-block-height) err-recovery-expired)
+    (asserts! (>= (len (get confirmations recovery)) (get required-confirmations recovery)) err-insufficient-confirmations)
+    (map-set digital-identities
+      { identity-id: identity-id }
+      (merge identity { 
+        owner: (get new-owner recovery),
+        updated-at: stacks-block-height
+      })
+    )
+    (map-set recovery-requests
+      { identity-id: identity-id }
+      (merge recovery { is-active: false })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-emergency-contact (identity-id uint) (contact principal))
+  (map-get? emergency-contacts { identity-id: identity-id, contact: contact })
+)
+
+(define-read-only (get-recovery-status (identity-id uint))
+  (map-get? recovery-requests { identity-id: identity-id })
+)
