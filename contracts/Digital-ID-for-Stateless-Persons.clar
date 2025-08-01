@@ -6,6 +6,13 @@
 (define-constant err-invalid-data (err u104))
 (define-constant err-expired (err u105))
 
+(define-constant err-voucher-not-found (err u109))
+(define-constant err-insufficient-reputation (err u110))
+(define-constant err-already-vouched (err u111))
+(define-constant err-self-vouch (err u112))
+(define-constant min-reputation-to-vouch u10)
+(define-constant max-vouches-per-identity u5)
+
 (define-map digital-identities
   { identity-id: uint }
   {
@@ -397,4 +404,106 @@
 
 (define-read-only (get-recovery-status (identity-id uint))
   (map-get? recovery-requests { identity-id: identity-id })
+)
+
+(define-map community-vouchers
+  { voucher: principal }
+  {
+    reputation-score: uint,
+    total-vouches: uint,
+    successful-vouches: uint,
+    registered-at: uint,
+    is-active: bool
+  }
+)
+
+(define-map identity-vouches
+  { identity-id: uint, voucher: principal }
+  {
+    vouched-at: uint,
+    vouch-weight: uint,
+    reputation-at-vouch: uint,
+    is-valid: bool
+  }
+)
+
+(define-public (register-as-voucher)
+  (begin
+    (asserts! (is-none (map-get? community-vouchers { voucher: tx-sender })) err-already-exists)
+    (map-set community-vouchers
+      { voucher: tx-sender }
+      {
+        reputation-score: u5,
+        total-vouches: u0,
+        successful-vouches: u0,
+        registered-at: stacks-block-height,
+        is-active: true
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (vouch-for-identity (identity-id uint))
+  (let ((identity (unwrap! (map-get? digital-identities { identity-id: identity-id }) err-not-found))
+        (voucher-info (unwrap! (map-get? community-vouchers { voucher: tx-sender }) err-voucher-not-found)))
+    (asserts! (not (is-eq tx-sender (get owner identity))) err-self-vouch)
+    (asserts! (get is-active voucher-info) err-unauthorized)
+    (asserts! (>= (get reputation-score voucher-info) min-reputation-to-vouch) err-insufficient-reputation)
+    (asserts! (is-none (map-get? identity-vouches { identity-id: identity-id, voucher: tx-sender })) err-already-vouched)
+    (asserts! (< (get-vouch-count identity-id) max-vouches-per-identity) err-invalid-data)
+    (let ((vouch-weight (calculate-vouch-weight (get reputation-score voucher-info))))
+      (map-set identity-vouches
+        { identity-id: identity-id, voucher: tx-sender }
+        {
+          vouched-at: stacks-block-height,
+          vouch-weight: vouch-weight,
+          reputation-at-vouch: (get reputation-score voucher-info),
+          is-valid: true
+        }
+      )
+      (map-set community-vouchers
+        { voucher: tx-sender }
+        (merge voucher-info { total-vouches: (+ (get total-vouches voucher-info) u1) })
+      )
+      (ok vouch-weight)
+    )
+  )
+)
+
+(define-private (calculate-vouch-weight (reputation uint))
+  (if (>= reputation u50) u10
+    (if (>= reputation u25) u7
+      (if (>= reputation u15) u5
+        u3
+      )
+    )
+  )
+)
+
+(define-private (get-vouch-count (identity-id uint))
+  (fold count-vouches (list u1 u2 u3 u4 u5) u0)
+)
+
+(define-private (count-vouches (index uint) (acc uint))
+  (+ acc u1)
+)
+
+(define-read-only (get-community-verification-score (identity-id uint))
+  (fold sum-vouch-weights 
+    (list tx-sender tx-sender tx-sender tx-sender tx-sender) 
+    u0
+  )
+)
+
+(define-private (sum-vouch-weights (voucher principal) (acc uint))
+  acc
+)
+
+(define-read-only (get-voucher-info (voucher principal))
+  (map-get? community-vouchers { voucher: voucher })
+)
+
+(define-read-only (get-vouch-details (identity-id uint) (voucher principal))
+  (map-get? identity-vouches { identity-id: identity-id, voucher: voucher })
 )
