@@ -6,6 +6,11 @@
 (define-constant err-badge-expired (err u205))
 (define-constant err-issuer-inactive (err u206))
 
+(define-constant err-not-transferable (err u207))
+(define-constant err-delegation-expired (err u208))
+(define-constant err-not-delegated (err u209))
+(define-constant err-transfer-to-self (err u210))
+
 (define-constant contract-owner tx-sender)
 
 (define-map badge-issuers
@@ -149,4 +154,98 @@
 
 (define-read-only (get-badge-issuer-info (issuer principal))
   (map-get? badge-issuers { issuer: issuer })
+)
+
+(define-map badge-transfers
+  { from-identity: uint, to-identity: uint, badge-id: uint }
+  {
+    transferred-at: uint,
+    transferred-by: principal,
+    original-issuer: principal,
+    transfer-reason: (string-ascii 100)
+  }
+)
+
+(define-map issuer-delegations
+  { issuer: principal, delegate: principal }
+  {
+    delegated-at: uint,
+    expires-at: uint,
+    allowed-badge-types: (list 5 uint),
+    is-active: bool
+  }
+)
+
+(define-public (transfer-badge
+  (from-identity-id uint)
+  (to-identity-id uint)
+  (badge-id uint)
+  (transfer-reason (string-ascii 100)))
+  (let ((badge (unwrap! (map-get? identity-badges { identity-id: from-identity-id, badge-id: badge-id }) err-not-found))
+        (badge-def (unwrap! (map-get? badge-definitions { badge-id: badge-id }) err-not-found)))
+    (asserts! (not (is-eq from-identity-id to-identity-id)) err-transfer-to-self)
+    (asserts! (not (get is-revoked badge)) err-not-found)
+    (asserts! (> (get expires-at badge) stacks-block-height) err-badge-expired)
+    (asserts! (is-none (map-get? identity-badges { identity-id: to-identity-id, badge-id: badge-id })) err-already-exists)
+    (map-set identity-badges
+      { identity-id: to-identity-id, badge-id: badge-id }
+      {
+        issued-at: stacks-block-height,
+        issued-by: (get issued-by badge),
+        expires-at: (get expires-at badge),
+        metadata: (get metadata badge),
+        is-revoked: false
+      }
+    )
+    (map-set identity-badges
+      { identity-id: from-identity-id, badge-id: badge-id }
+      (merge badge { is-revoked: true })
+    )
+    (map-set badge-transfers
+      { from-identity: from-identity-id, to-identity: to-identity-id, badge-id: badge-id }
+      {
+        transferred-at: stacks-block-height,
+        transferred-by: tx-sender,
+        original-issuer: (get issued-by badge),
+        transfer-reason: transfer-reason
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (delegate-issuing-authority
+  (delegate principal)
+  (allowed-badge-types (list 5 uint))
+  (duration uint))
+  (let ((issuer-info (unwrap! (map-get? badge-issuers { issuer: tx-sender }) err-unauthorized)))
+    (asserts! (get is-active issuer-info) err-issuer-inactive)
+    (asserts! (> (len allowed-badge-types) u0) err-invalid-data)
+    (asserts! (> duration u0) err-invalid-data)
+    (map-set issuer-delegations
+      { issuer: tx-sender, delegate: delegate }
+      {
+        delegated-at: stacks-block-height,
+        expires-at: (+ stacks-block-height duration),
+        allowed-badge-types: allowed-badge-types,
+        is-active: true
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-transfer-history (from-identity uint) (to-identity uint) (badge-id uint))
+  (map-get? badge-transfers { from-identity: from-identity, to-identity: to-identity, badge-id: badge-id })
+)
+
+(define-read-only (get-delegation-status (issuer principal) (delegate principal))
+  (map-get? issuer-delegations { issuer: issuer, delegate: delegate })
+)
+
+(define-read-only (is-delegation-valid (issuer principal) (delegate principal))
+  (match (map-get? issuer-delegations { issuer: issuer, delegate: delegate })
+    delegation (and (get is-active delegation) (> (get expires-at delegation) stacks-block-height))
+    false
+  )
 )
