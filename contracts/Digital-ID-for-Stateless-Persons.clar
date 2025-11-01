@@ -507,3 +507,74 @@
 (define-read-only (get-vouch-details (identity-id uint) (voucher principal))
   (map-get? identity-vouches { identity-id: identity-id, voucher: voucher })
 )
+
+
+(define-map identity-audit-trail
+  { identity-id: uint, sequence: uint }
+  {
+    action-type: (string-ascii 30),
+    actor: principal,
+    target-data: (string-ascii 100),
+    block-height: uint,
+    timestamp: uint,
+    metadata: (string-ascii 150)
+  }
+)
+
+(define-map audit-sequence-counter
+  { identity-id: uint }
+  { next-sequence: uint }
+)
+
+(define-constant audit-action-verification "verification")
+(define-constant audit-action-access-grant "access-grant")
+(define-constant audit-action-access-revoke "access-revoke")
+(define-constant audit-action-document-add "document-add")
+(define-constant audit-action-status-update "status-update")
+(define-constant audit-action-data-access "data-access")
+
+(define-private (log-audit-event
+  (identity-id uint)
+  (action-type (string-ascii 30))
+  (target-data (string-ascii 100))
+  (metadata (string-ascii 150)))
+  (let ((counter (default-to { next-sequence: u0 } (map-get? audit-sequence-counter { identity-id: identity-id })))
+        (current-seq (get next-sequence counter)))
+    (map-set identity-audit-trail
+      { identity-id: identity-id, sequence: current-seq }
+      {
+        action-type: action-type,
+        actor: tx-sender,
+        target-data: target-data,
+        block-height: stacks-block-height,
+        timestamp: stacks-block-height,
+        metadata: metadata
+      }
+    )
+    (map-set audit-sequence-counter
+      { identity-id: identity-id }
+      { next-sequence: (+ current-seq u1) }
+    )
+    current-seq
+  )
+)
+
+(define-public (log-identity-access
+  (identity-id uint)
+  (access-reason (string-ascii 100)))
+  (let ((identity (unwrap! (map-get? digital-identities { identity-id: identity-id }) err-not-found)))
+    (asserts! (can-access-identity identity-id tx-sender) err-unauthorized)
+    (ok (log-audit-event identity-id audit-action-data-access access-reason "Identity accessed"))
+  )
+)
+
+(define-read-only (get-audit-entry (identity-id uint) (sequence uint))
+  (map-get? identity-audit-trail { identity-id: identity-id, sequence: sequence })
+)
+
+(define-read-only (get-audit-count (identity-id uint))
+  (match (map-get? audit-sequence-counter { identity-id: identity-id })
+    counter (get next-sequence counter)
+    u0
+  )
+)
